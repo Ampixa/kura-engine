@@ -2,15 +2,13 @@
 
 One GPU thread runs every call in one batch. Three things make it fit calls:
   * the system prompt and tools are read once and shared by all callers;
-  * after a reply, the call's history is read in the background while the caller listens, so the next turn only
-    has to read the caller's new words;
-  * callers join and leave the running batch at any token.
+  * a caller's memory is set aside after each reply, so the next turn only reads their new words;
+  * new words are read in the same pass that writes everyone else's replies (see lanes.py).
 
 Speaks the part of the OpenAI chat API that Kura uses. It has no authentication: keep it on loopback.
 """
 import argparse
 import asyncio
-import copy
 import itertools
 import json
 import logging
@@ -20,15 +18,13 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
-import mlx.core as mx
 from aiohttp import web
-from mlx_lm import load
-from mlx_lm.generate import BatchGenerator
-from mlx_lm.sample_utils import make_sampler
+
+from lanes import CHUNK, SCRATCH, TRIM, Lanes, Snapshot
 
 LOG = logging.getLogger("kura_engine")
 STOP_TEXT = ("<eos>", "<turn|>", "<|tool_response>")
-MIN_SNAPSHOT_GAIN = 16  # tokens; a smaller saving is not worth another snapshot
+MAX_SYSTEMS = 4  # system prompts kept in memory
 
 
 @dataclass
@@ -38,16 +34,17 @@ class Request:
     max_tokens: int
     temperature: float
     emit: object  # called on the GPU thread with one dict per event
-    background: bool = False
     cancelled: bool = False
     created: float = field(default_factory=time.perf_counter)
     first: float | None = None
     n_prompt: int = 0
     n_out: int = 0
-    text: str = ""
     tool: list | None = None  # token ids of a tool call being written
     called: bool = False
     detok: object = None
+    system: tuple = ()
+    todo: list = field(default_factory=list)  # tokens still to be read
+    next: int = 0  # the last word written, not yet in memory
 
 
 def shared(a: list, b: list) -> int:
@@ -60,9 +57,12 @@ class Engine:
         self.inbox: queue.Queue = queue.Queue()
         self.ready = threading.Event()
         self.error: BaseException | None = None
-        self.snapshots: OrderedDict = OrderedDict()  # tuple(tokens) -> KV cache
-        self.systems: dict = {}  # system prompt + tools -> its shared tokens
-        self.active: dict[int, Request] = {}
+        self.system_ids: OrderedDict = OrderedDict()  # system prompt + tools -> the tokens all its callers share
+        self.systems: dict[tuple, Snapshot] = {}
+        self.parked: list[Snapshot] = []  # callers who are talking or listening, oldest first
+        self.waiting: list[Request] = []
+        self.reading: dict[int, Request | tuple] = {}  # scratch row -> a request, or the tokens of a system prompt
+        self.writing: list[Request] = []  # same order as the rows in Lanes
         threading.Thread(target=self._thread, daemon=True, name="gpu").start()
 
     # --- called from any thread
@@ -72,118 +72,161 @@ class Engine:
     # --- GPU thread
     def _thread(self) -> None:
         try:
-            self.model, self.tok = load(self.path)
-            ids = [self.tok.convert_tokens_to_ids(t) for t in STOP_TEXT]
+            self.lanes = Lanes(self.path, self.calls)
+            self.tok = self.lanes.tok
+            self.stops = {self.tok.convert_tokens_to_ids(t) for t in STOP_TEXT}
             self.tool_start = self.tok.convert_tokens_to_ids(self.tok.tool_call_start)
             self.tool_end = self.tok.convert_tokens_to_ids(self.tok.tool_call_end)
-            self.gen = BatchGenerator(self.model, completion_batch_size=2 * self.calls, prefill_batch_size=self.calls,
-                                      prefill_step_size=256, stop_tokens=[[i] for i in ids])
-            self.stops = set(ids)
             self.ready.set()
             while True:
-                self._admit()
-                for x in self.gen.next()[1]:
-                    self._token(x)
+                self._intake()
+                self._start()
+                if self.reading or self.writing:
+                    self._step()
         except BaseException as exc:
             self.error = exc
             LOG.exception("engine stopped")
             self.ready.set()
-            for r in [*self.active.values(), *self._drain()]:
-                r.emit({"error": f"engine stopped: {exc!r}"})
+            left = [*self.waiting, *self.writing, *(r for r in self.reading.values() if isinstance(r, Request))]
+            while True:  # also answers requests that arrive later
+                for r in left:
+                    r.emit({"error": f"engine stopped: {exc!r}"})
+                left = [self.inbox.get()]
 
-    def _drain(self) -> list:
-        out = []
+    def _intake(self) -> None:
+        busy = self.waiting or self.reading or self.writing
+        new = [] if busy else [self.inbox.get()]
         while not self.inbox.empty():
-            out.append(self.inbox.get())
-        return out
-
-    def _admit(self) -> None:
-        new = self._drain() if self.active else [self.inbox.get(), *self._drain()]
+            new.append(self.inbox.get())
         for r in new:
-            if r.cancelled:
-                continue
             try:
-                self._start(r)
+                self._prepare(r)
+                self.waiting.append(r)
             except Exception as exc:  # one bad request must not take the other calls down
                 LOG.exception("request refused")
                 r.emit({"error": repr(exc)})
-        gone = [uid for uid, r in self.active.items() if r.cancelled]
-        if gone:
-            self.gen.remove(gone)
-            for uid in gone:
-                del self.active[uid]
+        self.waiting = [r for r in self.waiting if not r.cancelled]
+        for k in [k for k, r in self.reading.items() if isinstance(r, Request) and r.cancelled]:
+            del self.reading[k]
+        for row in reversed([i for i, r in enumerate(self.writing) if r.cancelled]):
+            self._leave(row)
 
-    def _render(self, messages: list, tools: list, generate: bool) -> list:
-        return list(self.tok.apply_chat_template(messages, tools=tools or None, add_generation_prompt=generate,
-                                                 enable_thinking=False))
+    def _render(self, messages: list, tools: list) -> list:
+        return list(self.tok.apply_chat_template(messages, tools=tools or None, add_generation_prompt=True, enable_thinking=False))
 
-    def _system(self, r: Request) -> None:
-        """Read a system prompt + tools once: the part that is the same whatever the caller says."""
+    def _prepare(self, r: Request) -> None:
+        r.todo, r.detok = self._render(r.messages, r.tools), self.tok.detokenizer
         head = [m for m in r.messages[:1] if m["role"] == "system"]
         key = json.dumps([head, r.tools], sort_keys=True)
-        if key in self.systems:
-            return
-        a, b = (self._render([*head, {"role": "user", "content": c}], r.tools, True) for c in ("a", "7"))
-        tokens = a[:shared(a, b)]
-        cache = self.model.make_cache()
-        for i in range(0, len(tokens), 512):
-            self.model(mx.array([tokens[i:i + 512]]), cache=cache)
-            mx.eval([c.state for c in cache])
-        self.systems[key] = tuple(tokens)
-        self.snapshots[tuple(tokens)] = cache
+        if key not in self.system_ids:  # the part that is the same whatever the caller says
+            a, b = (self._render([*head, {"role": "user", "content": c}], r.tools) for c in ("a", "7"))
+            self.system_ids[key] = tuple(a[:shared(a, b)])
+        self.system_ids.move_to_end(key)
+        r.system = self.system_ids[key]
 
-    def _start(self, r: Request) -> None:
-        self._system(r)
-        tokens = self._render(r.messages, r.tools, not r.background)
-        best = max((k for k in self.snapshots if len(k) < len(tokens) and tuple(tokens[:len(k)]) == k), key=len, default=())
-        if best:
-            self.snapshots.move_to_end(best)
-        if r.background and len(tokens) - len(best) < MIN_SNAPSHOT_GAIN:
-            return
-        cache = copy.deepcopy(self.snapshots[best]) if best else None
-        r.n_prompt, r.detok = len(tokens) - len(best), self.tok.detokenizer
-        uid, = self.gen.insert([tokens[len(best):]], max_tokens=[r.max_tokens], caches=[cache], all_tokens=[list(best)],
-                               samplers=[make_sampler(r.temperature)])
-        self.active[uid] = r
+    def _start(self) -> None:
+        """Give waiting callers a scratch row, starting from the most that is already in memory."""
+        for r in list(self.waiting):
+            free = [k for k in range(SCRATCH) if k not in self.reading]
+            requests = sum(isinstance(x, Request) for x in self.reading.values())
+            if not free:
+                return
+            row = self.lanes.scratch(free[0])
+            if r.system not in self.systems:  # read it once; everyone who needs it waits
+                if r.system not in self.reading.values():
+                    self.lanes.tokens[row] = []
+                    self.reading[free[0]] = r.system
+                continue
+            if len(self.writing) + requests >= self.calls:
+                return
+            limit = len(r.todo) - 1  # at least one token must be read to get the first word
+            best, keep = self.systems[r.system], min(len(r.system), limit)
+            for s in self.parked:
+                n = min(shared(s.tokens, r.todo), limit)
+                if n > keep and len(s.tokens) - n <= TRIM:
+                    best, keep = s, n
+            if len(best.tokens) - keep > TRIM:
+                raise RuntimeError("the system prompt is longer than the text that contains it")
+            self.lanes.load(row, best, keep)
+            self.parked = [s for s in self.parked if s is not best]  # replaced when this reply ends
+            r.todo, r.n_prompt = r.todo[keep:], len(r.todo) - keep
+            self.waiting.remove(r)
+            self.reading[free[0]] = r
 
-    def _token(self, x) -> None:
-        r = self.active.get(x.uid)
-        if r is None:
-            return
-        if r.background:
-            if x.finish_reason:
-                del self.active[x.uid]
-                self._remember(x.all_tokens, x.prompt_cache)
-            return
+    def _step(self) -> None:
+        n = len(self.writing)
+        # The GPU works in blocks of 32 tokens, so fill one up. With nobody writing, nobody is held up by bigger ones.
+        room = CHUNK if not n else 32 - n if n <= 24 else 64 - n
+        parts, ends = [], []
+        for k, r in sorted(self.reading.items(), key=lambda x: not isinstance(x[1], Request)):  # callers before system prompts
+            if room <= 0:
+                break
+            is_call = isinstance(r, Request)
+            todo = r.todo if is_call else r[len(self.lanes.tokens[self.lanes.scratch(k)]):]
+            new = list(todo[:min(room, CHUNK)])
+            done = is_call and len(new) == len(todo)
+            if is_call:
+                r.todo = r.todo[len(new):]
+            room -= len(new)
+            parts.append((k, new, done))
+            if done:
+                ends.append((k, r))
+        scores = self.lanes.step([r.next for r in self.writing], parts)
+        if scores is not None:
+            words = self.lanes.pick(scores, [r.temperature for r in [*self.writing, *(r for _, r in ends)]])
+            for k, r in ends:
+                del self.reading[k]
+                self.lanes.join(k)
+                self.writing.append(r)
+            for row in reversed([i for i, (r, w) in enumerate(zip(list(self.writing), words)) if self._word(r, w)]):
+                self._leave(row)
+        for k, r in list(self.reading.items()):
+            row = self.lanes.scratch(k)
+            if not isinstance(r, Request) and len(self.lanes.tokens[row]) == len(r):
+                self.systems[r] = self.lanes.park(row)
+                del self.reading[k]
+                keep = list(dict.fromkeys(reversed(self.system_ids.values())))[:MAX_SYSTEMS]
+                needed = {x.system for x in self.waiting}
+                self.systems = {t: s for t, s in self.systems.items() if t in keep or t in needed}
+
+    def _leave(self, row: int) -> None:
+        """The reply is over or was interrupted: set the caller's memory aside for their next turn."""
+        self.parked = [*self.parked, self.lanes.park(row)][-(self.calls + 2):]
+        self.lanes.leave(row)
+        last = self.writing.pop()
+        if row < len(self.writing):
+            self.writing[row] = last
+
+    def _word(self, r: Request, word: int) -> bool:
+        """Pass one word on to the caller. True when the reply is over."""
         r.first = r.first or time.perf_counter()
         r.n_out += 1
-        if x.token == self.tool_start:
+        r.next = word
+        if word == self.tool_start:
             r.tool = []
-        elif x.token == self.tool_end and r.tool is not None:
-            self._tool_call(r)
+        elif word == self.tool_end and r.tool is not None:
+            if not self._tool_call(r):
+                return True
         elif r.tool is not None:
-            r.tool.append(x.token)
-        elif x.token not in self.stops:
-            r.detok.add_token(x.token)
+            r.tool.append(word)
+        elif word not in self.stops:
+            r.detok.add_token(word)
             self._say(r, r.detok.last_segment)
-        if x.finish_reason:
-            del self.active[x.uid]
-            r.detok.finalize()
-            self._say(r, r.detok.last_segment)
-            now = time.perf_counter()
-            r.emit({"finish": "tool_calls" if r.called else x.finish_reason, "timings": {
-                "prompt_n": r.n_prompt, "prompt_ms": (r.first - r.created) * 1e3, "predicted_n": r.n_out,
-                "predicted_per_second": (r.n_out - 1) / (now - r.first) if r.n_out > 1 else 0.0}})
-            if r.text and not r.called and r.max_tokens > 1:  # read the history now, while the caller listens
-                self.inbox.put(Request([*r.messages, {"role": "assistant", "content": r.text.strip()}], r.tools, 1, 0.0,
-                                       lambda event: None, background=True))
+        if word not in self.stops and r.n_out < r.max_tokens:
+            return False
+        r.detok.finalize()
+        self._say(r, r.detok.last_segment)
+        now = time.perf_counter()
+        r.emit({"finish": "tool_calls" if r.called else "stop" if word in self.stops else "length", "timings": {
+            "prompt_n": r.n_prompt, "prompt_ms": (r.first - r.created) * 1e3, "predicted_n": r.n_out,
+            "predicted_per_second": (r.n_out - 1) / (now - r.first) if r.n_out > 1 else 0.0}})
+        return True
 
     def _say(self, r: Request, piece: str) -> None:
         if piece:
-            r.text += piece
             r.emit({"text": piece})
 
-    def _tool_call(self, r: Request) -> None:
+    def _tool_call(self, r: Request) -> bool:
         raw = self.tok.decode(r.tool)
         r.tool = None
         try:
@@ -191,19 +234,11 @@ class Engine:
         except ValueError as exc:
             LOG.warning("unreadable tool call %r: %s", raw, exc)
             r.emit({"error": f"the model wrote an unreadable tool call: {exc}"})
-            r.cancelled = True
-            return
+            return False
         r.called = True
         for c in calls if isinstance(calls, list) else [calls]:
             r.emit({"tool": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}})
-
-    def _remember(self, tokens: list, cache: list) -> None:
-        held = cache[0].offset  # what the cache really contains; the last sampled token may not be in it
-        self.snapshots[tuple(tokens[:held])] = cache
-        keep = set(self.systems.values())
-        calls = [k for k in self.snapshots if k not in keep]
-        for k in calls[:max(0, len(calls) - 2 * self.calls)]:
-            del self.snapshots[k]
+        return True
 
 
 def app(engine: Engine) -> web.Application:
