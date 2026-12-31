@@ -2,9 +2,15 @@
 
 Our own LLM server for Kura phone calls, for Macs with Apple silicon. It runs Gemma-4 E4B on MLX, with no llama.cpp.
 
-**Status: experimental, not for live calls.** With the first 4-bit model file we tried, it repeated 26 of 162 rupee amounts wrongly;
-llama.cpp got 1 of 162 wrong. `convert_gguf.py` makes a model from the same weights llama.cpp uses, to find out whether the file was
-the cause. Do not quote speed numbers until the amounts test passes on the same model.
+**Status: experimental, not for live calls yet.** Rupee amounts repeated wrongly, out of 162 (`check_amounts.py`):
+
+| Engine and model file | Wrong |
+|---|---:|
+| kura-engine, weights converted from the GGUF with `convert_gguf.py` | 0 |
+| llama.cpp, the GGUF itself | 1 |
+| kura-engine, the ready-made `Anotos/Gemma-4-E4B-Heretic-MLX-4bit` | 26 |
+
+So use the converted weights, not the ready-made file. Only one sentence pattern has been tested, with typed text.
 
 ## How it works
 
