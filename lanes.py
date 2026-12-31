@@ -63,6 +63,7 @@ class Lanes:
         self.table = DiskTable(Path(path), "language_model.model.embed_tokens_per_layer", config)
         self.m.embed_tokens_per_layer = None  # not read yet, so it never takes GPU memory
         mx.eval(model.parameters())
+        mx.set_cache_limit(256 << 20)  # by default MLX holds on to every buffer it has ever freed
         self.window = self.m.window_size
         self.ring = self.window + CHUNK + TRIM
         self.max_rows, self.n = rows, 0  # n callers are writing
